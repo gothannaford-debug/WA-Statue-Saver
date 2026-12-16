@@ -1,0 +1,832 @@
+name: Build APK
+
+on:
+  push:
+    branches: [ main ]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: 8.9
+
+      - name: Install Android SDK
+        run: |
+          yes | $ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager --licenses > /dev/null || true
+          $ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager "platforms;android-34" "build-tools;34.0.0" > /dev/null
+
+      - name: Generate project files
+        run: |
+          mkdir -p app
+          cat > app/build.gradle.kts <<'__EOF__'
+          plugins {
+              id("com.android.application")
+              id("org.jetbrains.kotlin.android")
+          }
+
+          android {
+              namespace = "com.wsdl.app"
+              compileSdk = 34
+              defaultConfig {
+                  applicationId = "com.wsdl.app"
+                  minSdk = 30
+                  targetSdk = 34
+                  versionCode = 1
+                  versionName = "1.0"
+              }
+              compileOptions {
+                  sourceCompatibility = JavaVersion.VERSION_17
+                  targetCompatibility = JavaVersion.VERSION_17
+              }
+              kotlinOptions { jvmTarget = "17" }
+          }
+          __EOF__
+          mkdir -p app/src/main
+          cat > app/src/main/AndroidManifest.xml <<'__EOF__'
+          <?xml version="1.0" encoding="utf-8"?>
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+
+              <uses-permission android:name="android.permission.MANAGE_EXTERNAL_STORAGE"/>
+
+              <application
+                  android:label="حفظ حالات واتساب"
+                  android:icon="@drawable/ic_status"
+                  android:supportsRtl="true"
+                  android:theme="@style/Theme.WS">
+
+                  <activity
+                      android:name=".SplashActivity"
+                      android:exported="true"
+                      android:theme="@style/Theme.Splash">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN"/>
+                          <category android:name="android.intent.category.LAUNCHER"/>
+                      </intent-filter>
+                  </activity>
+
+                  <activity android:name=".MainActivity" android:exported="false"/>
+                  <activity android:name=".PickerActivity" android:exported="false"/>
+
+                  <service
+                      android:name=".BubbleService"
+                      android:exported="true"
+                      android:label="حفظ حالات واتساب"
+                      android:permission="android.permission.BIND_ACCESSIBILITY_SERVICE">
+                      <intent-filter>
+                          <action android:name="android.accessibilityservice.AccessibilityService"/>
+                      </intent-filter>
+                      <meta-data
+                          android:name="android.accessibilityservice"
+                          android:resource="@xml/accessibility_config"/>
+                  </service>
+              </application>
+          </manifest>
+          __EOF__
+          mkdir -p app/src/main/java/com/wsdl/app
+          cat > app/src/main/java/com/wsdl/app/BubbleService.kt <<'__EOF__'
+          package com.wsdl.app
+
+          import android.accessibilityservice.AccessibilityService
+          import android.content.Intent
+          import android.graphics.PixelFormat
+          import android.os.Environment
+          import android.os.Handler
+          import android.os.Looper
+          import android.view.Gravity
+          import android.view.HapticFeedbackConstants
+          import android.view.MotionEvent
+          import android.view.WindowManager
+          import android.view.accessibility.AccessibilityEvent
+          import android.widget.ImageView
+          import android.widget.Toast
+
+          class BubbleService : AccessibilityService() {
+
+              companion object {
+                  var instance: BubbleService? = null
+                  val WA = setOf("com.whatsapp", "com.whatsapp.w4b")
+              }
+
+              private lateinit var wm: WindowManager
+              private val ui = Handler(Looper.getMainLooper())
+              private val prefs by lazy { getSharedPreferences("ws", MODE_PRIVATE) }
+              private var bubble: ImageView? = null
+              private var inWhatsApp = false
+
+              override fun onServiceConnected() {
+                  super.onServiceConnected()
+                  instance = this
+                  wm = getSystemService(WINDOW_SERVICE) as WindowManager
+              }
+
+              override fun onAccessibilityEvent(e: AccessibilityEvent?) {
+                  if (e == null || e.eventType != AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED) return
+                  val pkg = e.packageName?.toString() ?: return
+                  val cls = e.className?.toString() ?: ""
+
+                  if (pkg == packageName) {
+                      // شاشات تطبيقنا نفسه تُخفي الأيقونة، أما نافذة الأيقونة نفسها فنتجاهلها
+                      if (cls.startsWith("com.wsdl.app.")) { inWhatsApp = false; refresh() }
+                      return
+                  }
+                  if (pkg == "com.android.systemui" || pkg.contains("inputmethod") || pkg.contains("keyboard")) return
+
+                  inWhatsApp = pkg in WA
+                  refresh()
+              }
+
+              override fun onInterrupt() {}
+
+              override fun onUnbind(intent: Intent?): Boolean {
+                  hideBubble()
+                  instance = null
+                  return super.onUnbind(intent)
+              }
+
+              fun refresh() {
+                  val on = prefs.getBoolean("on", false)
+                  if (on && inWhatsApp) showBubble() else hideBubble()
+              }
+
+              // ---------- الأيقونة العائمة ----------
+
+              private fun showBubble() {
+                  if (bubble != null) return
+                  val dm = resources.displayMetrics
+                  val size = (58 * dm.density).toInt()
+
+                  val lp = WindowManager.LayoutParams(
+                      size, size,
+                      WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
+                      WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                          WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL,
+                      PixelFormat.TRANSLUCENT
+                  ).apply {
+                      gravity = Gravity.TOP or Gravity.START
+                      x = prefs.getInt("bx", dm.widthPixels - size - 16)
+                      y = prefs.getInt("by", dm.heightPixels / 2)
+                  }
+
+                  val v = ImageView(this).apply {
+                      setImageResource(R.drawable.ic_status)
+                      alpha = 0.92f
+                  }
+
+                  var sx = 0; var sy = 0
+                  var tx = 0f; var ty = 0f
+                  var moved = false
+                  var longFired = false
+                  val longRun = Runnable {
+                      longFired = true
+                      v.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
+                      openPicker()
+                  }
+
+                  v.setOnTouchListener { view, ev ->
+                      when (ev.action) {
+                          MotionEvent.ACTION_DOWN -> {
+                              sx = lp.x; sy = lp.y; tx = ev.rawX; ty = ev.rawY
+                              moved = false; longFired = false
+                              ui.postDelayed(longRun, 650)
+                          }
+                          MotionEvent.ACTION_MOVE -> {
+                              val dx = (ev.rawX - tx).toInt()
+                              val dy = (ev.rawY - ty).toInt()
+                              if (Math.abs(dx) + Math.abs(dy) > 14) {
+                                  moved = true
+                                  ui.removeCallbacks(longRun)
+                              }
+                              if (moved) {
+                                  lp.x = sx + dx; lp.y = sy + dy
+                                  try { wm.updateViewLayout(view, lp) } catch (ex: Exception) {}
+                              }
+                          }
+                          MotionEvent.ACTION_UP -> {
+                              ui.removeCallbacks(longRun)
+                              if (moved) {
+                                  prefs.edit().putInt("bx", lp.x).putInt("by", lp.y).apply()
+                              } else if (!longFired) {
+                                  view.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY)
+                                  quickSave()
+                              }
+                          }
+                          MotionEvent.ACTION_CANCEL -> ui.removeCallbacks(longRun)
+                      }
+                      true
+                  }
+
+                  try { wm.addView(v, lp); bubble = v } catch (ex: Exception) {}
+              }
+
+              private fun hideBubble() {
+                  bubble?.let { try { wm.removeView(it) } catch (ex: Exception) {} }
+                  bubble = null
+              }
+
+              private fun toast(t: String) = ui.post {
+                  Toast.makeText(applicationContext, t, Toast.LENGTH_SHORT).show()
+              }
+
+              // ---------- الحفظ ----------
+
+              // حفظ أحدث حالة تم تنزيلها (هي الحالة التي تشاهدها عادةً)
+              private fun quickSave() {
+                  if (!Environment.isExternalStorageManager()) {
+                      toast("فعّل «الوصول لكل الملفات» من التطبيق أولاً")
+                      return
+                  }
+                  Thread {
+                      val top = StatusRepo.list().firstOrNull()
+                      if (top == null) {
+                          toast("لا توجد حالات. افتح الحالة أولاً ثم جرّب")
+                      } else {
+                          toast(
+                              when (Saver.save(applicationContext, top.file)) {
+                                  Saver.SAVED -> if (top.video) "تم حفظ الفيديو ✔" else "تم حفظ الصورة ✔"
+                                  Saver.EXISTS -> "هذه الحالة محفوظة بالفعل"
+                                  else -> "تعذر الحفظ"
+                              }
+                          )
+                      }
+                  }.start()
+              }
+
+              private fun openPicker() {
+                  startActivity(
+                      Intent(this, PickerActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                  )
+              }
+          }
+          __EOF__
+          mkdir -p app/src/main/java/com/wsdl/app
+          cat > app/src/main/java/com/wsdl/app/MainActivity.kt <<'__EOF__'
+          package com.wsdl.app
+
+          import android.app.Activity
+          import android.app.AlertDialog
+          import android.content.Intent
+          import android.graphics.Color
+          import android.graphics.Typeface
+          import android.graphics.drawable.GradientDrawable
+          import android.net.Uri
+          import android.os.Bundle
+          import android.os.Environment
+          import android.provider.Settings
+          import android.view.Gravity
+          import android.view.View
+          import android.widget.Button
+          import android.widget.LinearLayout
+          import android.widget.ScrollView
+          import android.widget.TextView
+          import android.widget.Toast
+
+          class MainActivity : Activity() {
+
+              private lateinit var tvA11y: TextView
+              private lateinit var tvFiles: TextView
+              private lateinit var tvRun: TextView
+              private val prefs by lazy { getSharedPreferences("ws", MODE_PRIVATE) }
+
+              private fun dp(v: Int) = (v * resources.displayMetrics.density).toInt()
+
+              private fun shape(color: Int, radius: Int, stroke: Int = 0, strokeColor: Int = 0) =
+                  GradientDrawable().apply {
+                      setColor(color)
+                      cornerRadius = dp(radius).toFloat()
+                      if (stroke > 0) setStroke(dp(stroke), strokeColor)
+                  }
+
+              private fun text(t: String, size: Float, color: Int) = TextView(this).apply {
+                  text = t; textSize = size; setTextColor(color); gravity = Gravity.START
+              }
+
+              private fun button(t: String, bg: Int, fg: Int, stroke: Int = 0, onClick: () -> Unit) =
+                  Button(this).apply {
+                      text = t; textSize = 18f; setTextColor(fg); isAllCaps = false
+                      stateListAnimator = null
+                      background = shape(bg, 16, if (stroke != 0) 2 else 0, stroke)
+                      setOnClickListener { onClick() }
+                      layoutParams = LinearLayout.LayoutParams(0, dp(56), 1f).apply {
+                          setMargins(dp(5), 0, dp(5), 0)
+                      }
+                  }
+
+              override fun onCreate(savedInstanceState: Bundle?) {
+                  super.onCreate(savedInstanceState)
+                  val white = Color.WHITE
+                  val mute = Color.parseColor("#8696A0")
+                  val green = Color.parseColor("#25D366")
+
+                  val root = LinearLayout(this).apply {
+                      orientation = LinearLayout.VERTICAL
+                      layoutDirection = View.LAYOUT_DIRECTION_RTL
+                      setPadding(dp(22), dp(56), dp(22), dp(28))
+                  }
+
+                  root.addView(text("حفظ حالات واتساب", 30f, white).apply { setTypeface(typeface, Typeface.BOLD) })
+                  root.addView(text("صور وفيديوهات الستوري بضغطة واحدة", 16f, green).apply { setPadding(0, dp(4), 0, dp(24)) })
+
+                  val card = LinearLayout(this).apply {
+                      orientation = LinearLayout.VERTICAL
+                      background = shape(Color.parseColor("#1F2C34"), 18)
+                      setPadding(dp(18), dp(16), dp(18), dp(16))
+                  }
+                  tvA11y = text("", 16f, white).apply { setPadding(0, 0, 0, dp(8)) }
+                  tvFiles = text("", 16f, white).apply { setPadding(0, 0, 0, dp(8)) }
+                  tvRun = text("", 16f, white)
+                  card.addView(tvA11y); card.addView(tvFiles); card.addView(tvRun)
+                  root.addView(card)
+
+                  val row1 = LinearLayout(this).apply {
+                      orientation = LinearLayout.HORIZONTAL
+                      setPadding(0, dp(22), 0, dp(10))
+                  }
+                  row1.addView(button("تشغيل", green, Color.parseColor("#04201D")) { turnOn() })
+                  row1.addView(button("إيقاف", Color.TRANSPARENT, white, Color.parseColor("#2A3942")) { turnOff() })
+                  root.addView(row1)
+
+                  val row2 = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+                  row2.addView(button("عرض الحالات واختيار ما أحفظه", Color.TRANSPARENT, green, green) {
+                      startActivity(Intent(this, PickerActivity::class.java))
+                  })
+                  root.addView(row2)
+
+                  root.addView(text(
+                      "\nطريقة الاستخدام\n\n" +
+                      "١. اضغط تشغيل (أول مرة تفعّل خدمة الوصول والوصول لكل الملفات).\n" +
+                      "٢. افتح واتساب، ستظهر أيقونة ⬇ عائمة داخله فقط.\n" +
+                      "٣. افتح الحالة (الستوري) واضغط الأيقونة، فتُحفظ في المعرض.\n" +
+                      "٤. لاختيار حالة بعينها اضغط الأيقونة مطولاً.\n" +
+                      "٥. تجد الملفات في Pictures/WhatsApp Status و Movies/WhatsApp Status.\n\n" +
+                      "احترم خصوصية أصحاب الحالات، ولا تعيد نشرها بدون إذنهم.",
+                      15f, mute
+                  ).apply { setLineSpacing(dp(4).toFloat(), 1f) })
+
+                  setContentView(ScrollView(this).apply {
+                      setBackgroundColor(Color.parseColor("#0B141A"))
+                      addView(root)
+                  })
+              }
+
+              override fun onResume() {
+                  super.onResume()
+                  updateStatus()
+              }
+
+              private fun a11yEnabled(): Boolean {
+                  val s = Settings.Secure.getString(contentResolver, Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES)
+                      ?: return false
+                  return s.split(':').any { it.startsWith("$packageName/") }
+              }
+
+              private fun updateStatus() {
+                  val ok = Color.parseColor("#25D366")
+                  val bad = Color.parseColor("#FF6B81")
+                  val a = a11yEnabled()
+                  val f = Environment.isExternalStorageManager()
+                  val on = a && f && prefs.getBoolean("on", false)
+
+                  tvA11y.text = if (a) "✔  خدمة الوصول مفعّلة" else "✖  خدمة الوصول غير مفعّلة"
+                  tvA11y.setTextColor(if (a) ok else bad)
+                  tvFiles.text = if (f) "✔  الوصول لكل الملفات مفعّل" else "✖  الوصول لكل الملفات غير مفعّل"
+                  tvFiles.setTextColor(if (f) ok else bad)
+                  tvRun.text = if (on) "✔  الأيقونة العائمة تعمل داخل واتساب" else "●  الأيقونة العائمة متوقفة"
+                  tvRun.setTextColor(if (on) ok else Color.parseColor("#8696A0"))
+              }
+
+              private fun turnOn() {
+                  if (!a11yEnabled()) { showHelp(); return }
+                  if (!Environment.isExternalStorageManager()) {
+                      Toast.makeText(this, "فعّل «السماح بالوصول لكل الملفات» ثم ارجع واضغط تشغيل", Toast.LENGTH_LONG).show()
+                      startActivity(
+                          Intent(Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION, Uri.parse("package:$packageName"))
+                      )
+                      return
+                  }
+                  prefs.edit().putBoolean("on", true).apply()
+                  BubbleService.instance?.refresh()
+                  updateStatus()
+                  Toast.makeText(this, "تم التشغيل. افتح واتساب الآن", Toast.LENGTH_LONG).show()
+              }
+
+              private fun turnOff() {
+                  prefs.edit().putBoolean("on", false).apply()
+                  BubbleService.instance?.refresh()
+                  updateStatus()
+                  Toast.makeText(this, "تم الإيقاف", Toast.LENGTH_SHORT).show()
+              }
+
+              private fun showHelp() {
+                  AlertDialog.Builder(this)
+                      .setTitle("تفعيل خدمة الوصول")
+                      .setMessage(
+                          "الأيقونة العائمة تحتاج تفعيل خدمة الوصول مرة واحدة:\n\n" +
+                          "١. اضغط «فتح الإعدادات» ← التطبيقات المثبتة ← حفظ حالات واتساب ← فعّلها.\n\n" +
+                          "لو الزر رمادي ولا يمكن تفعيله:\n" +
+                          "اضغط «معلومات التطبيق» ← قائمة ⋮ ← «السماح بالإعدادات المقيّدة»، ثم ارجع وفعّل الخدمة."
+                      )
+                      .setPositiveButton("فتح الإعدادات") { _, _ ->
+                          startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
+                      }
+                      .setNeutralButton("معلومات التطبيق") { _, _ ->
+                          startActivity(
+                              Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:$packageName"))
+                          )
+                      }
+                      .setNegativeButton("إلغاء", null)
+                      .show()
+              }
+          }
+          __EOF__
+          mkdir -p app/src/main/java/com/wsdl/app
+          cat > app/src/main/java/com/wsdl/app/PickerActivity.kt <<'__EOF__'
+          package com.wsdl.app
+
+          import android.app.Activity
+          import android.graphics.Bitmap
+          import android.graphics.Color
+          import android.graphics.drawable.GradientDrawable
+          import android.media.ThumbnailUtils
+          import android.os.Bundle
+          import android.os.Environment
+          import android.util.Size
+          import android.view.Gravity
+          import android.view.View
+          import android.view.ViewGroup
+          import android.widget.BaseAdapter
+          import android.widget.Button
+          import android.widget.ImageView
+          import android.widget.LinearLayout
+          import android.widget.ListView
+          import android.widget.TextView
+          import android.widget.Toast
+          import java.text.SimpleDateFormat
+          import java.util.Date
+          import java.util.Locale
+          import java.util.concurrent.ConcurrentHashMap
+
+          class PickerActivity : Activity() {
+
+              private val cache = ConcurrentHashMap<String, Bitmap>()
+              private fun dp(v: Int) = (v * resources.displayMetrics.density).toInt()
+
+              private class Holder(val iv: ImageView, val tv: TextView, val btn: Button)
+
+              override fun onCreate(savedInstanceState: Bundle?) {
+                  super.onCreate(savedInstanceState)
+                  val white = Color.WHITE
+                  val mute = Color.parseColor("#8696A0")
+
+                  val root = LinearLayout(this).apply {
+                      orientation = LinearLayout.VERTICAL
+                      layoutDirection = View.LAYOUT_DIRECTION_RTL
+                      setBackgroundColor(Color.parseColor("#0B141A"))
+                      setPadding(dp(16), dp(44), dp(16), dp(8))
+                  }
+                  root.addView(TextView(this).apply {
+                      text = "حالات واتساب الأخيرة"; textSize = 22f; setTextColor(white); gravity = Gravity.START
+                  })
+                  root.addView(TextView(this).apply {
+                      text = "الأحدث أولاً. اضغط «حفظ» لحفظها في المعرض."
+                      textSize = 14f; setTextColor(mute); gravity = Gravity.START
+                      setPadding(0, dp(4), 0, dp(12))
+                  })
+
+                  val items = if (Environment.isExternalStorageManager()) StatusRepo.list().take(80) else emptyList()
+
+                  if (items.isEmpty()) {
+                      root.addView(TextView(this).apply {
+                          text = "لا توجد حالات. شاهد حالة في واتساب أولاً، وتأكد من تفعيل «الوصول لكل الملفات» من الشاشة الرئيسية."
+                          textSize = 16f; setTextColor(mute); gravity = Gravity.START
+                      })
+                  } else {
+                      val lv = ListView(this)
+                      lv.divider = null
+                      lv.adapter = object : BaseAdapter() {
+                          override fun getCount() = items.size
+                          override fun getItem(p: Int) = items[p]
+                          override fun getItemId(p: Int) = p.toLong()
+                          override fun getView(p: Int, cv: View?, parent: ViewGroup?): View {
+                              val h: Holder
+                              val row: LinearLayout
+                              if (cv == null) {
+                                  val iv = ImageView(this@PickerActivity).apply {
+                                      scaleType = ImageView.ScaleType.CENTER_CROP
+                                      setBackgroundColor(Color.parseColor("#1F2C34"))
+                                      layoutParams = LinearLayout.LayoutParams(dp(84), dp(84))
+                                  }
+                                  val tv = TextView(this@PickerActivity).apply {
+                                      textSize = 15f; setTextColor(white); gravity = Gravity.START
+                                      layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+                                          .apply { setMargins(dp(12), 0, dp(12), 0) }
+                                  }
+                                  val btn = Button(this@PickerActivity).apply {
+                                      text = "حفظ"; isAllCaps = false; textSize = 15f
+                                      setTextColor(Color.parseColor("#04201D"))
+                                      stateListAnimator = null
+                                      background = GradientDrawable().apply {
+                                          setColor(Color.parseColor("#25D366")); cornerRadius = dp(12).toFloat()
+                                      }
+                                      layoutParams = LinearLayout.LayoutParams(dp(80), dp(44))
+                                  }
+                                  row = LinearLayout(this@PickerActivity).apply {
+                                      orientation = LinearLayout.HORIZONTAL
+                                      gravity = Gravity.CENTER_VERTICAL
+                                      setPadding(0, dp(6), 0, dp(6))
+                                      addView(iv); addView(tv); addView(btn)
+                                  }
+                                  h = Holder(iv, tv, btn)
+                                  row.tag = h
+                              } else {
+                                  row = cv as LinearLayout
+                                  h = row.tag as Holder
+                              }
+
+                              val item = items[p]
+                              val kind = if (item.video) "🎬 فيديو" else "🖼 صورة"
+                              val time = SimpleDateFormat("d MMM  HH:mm", Locale("ar")).format(Date(item.file.lastModified()))
+                              h.tv.text = kind + "\n" + time
+                              loadThumb(item, h.iv)
+                              h.btn.setOnClickListener {
+                                  Thread {
+                                      val r = Saver.save(applicationContext, item.file)
+                                      runOnUiThread {
+                                          Toast.makeText(
+                                              this@PickerActivity,
+                                              when (r) {
+                                                  Saver.SAVED -> "تم الحفظ ✔"
+                                                  Saver.EXISTS -> "محفوظة بالفعل"
+                                                  else -> "تعذر الحفظ"
+                                              },
+                                              Toast.LENGTH_SHORT
+                                          ).show()
+                                      }
+                                  }.start()
+                              }
+                              return row
+                          }
+                      }
+                      root.addView(lv, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f))
+                  }
+                  setContentView(root)
+              }
+
+              private fun loadThumb(item: StatusRepo.Item, iv: ImageView) {
+                  val path = item.file.path
+                  iv.tag = path
+                  val c = cache[path]
+                  if (c != null) { iv.setImageBitmap(c); return }
+                  iv.setImageDrawable(null)
+                  Thread {
+                      val bmp: Bitmap? = try {
+                          if (item.video) ThumbnailUtils.createVideoThumbnail(item.file, Size(240, 240), null)
+                          else ThumbnailUtils.createImageThumbnail(item.file, Size(240, 240), null)
+                      } catch (e: Exception) { null }
+                      if (bmp != null) {
+                          cache[path] = bmp
+                          runOnUiThread { if (iv.tag == path) iv.setImageBitmap(bmp) }
+                      }
+                  }.start()
+              }
+          }
+          __EOF__
+          mkdir -p app/src/main/java/com/wsdl/app
+          cat > app/src/main/java/com/wsdl/app/Saver.kt <<'__EOF__'
+          package com.wsdl.app
+
+          import android.content.ContentValues
+          import android.content.Context
+          import android.os.Environment
+          import android.provider.MediaStore
+          import java.io.File
+
+          object Saver {
+              const val FAIL = 0
+              const val SAVED = 1
+              const val EXISTS = 2
+
+              fun save(ctx: Context, f: File): Int {
+                  return try {
+                      val ext = f.extension.lowercase()
+                      val video = ext in setOf("mp4", "3gp", "mkv")
+                      val mime = when (ext) {
+                          "jpg", "jpeg" -> "image/jpeg"
+                          "png" -> "image/png"
+                          "webp" -> "image/webp"
+                          "gif" -> "image/gif"
+                          "3gp" -> "video/3gpp"
+                          else -> "video/mp4"
+                      }
+                      val name = "WA_" + f.nameWithoutExtension + "." + ext
+                      val collection = if (video) MediaStore.Video.Media.EXTERNAL_CONTENT_URI
+                                       else MediaStore.Images.Media.EXTERNAL_CONTENT_URI
+
+                      val exists = ctx.contentResolver.query(
+                          collection, arrayOf(MediaStore.MediaColumns._ID),
+                          MediaStore.MediaColumns.DISPLAY_NAME + "=?", arrayOf(name), null
+                      )?.use { it.count > 0 } ?: false
+                      if (exists) return EXISTS
+
+                      val values = ContentValues().apply {
+                          put(MediaStore.MediaColumns.DISPLAY_NAME, name)
+                          put(MediaStore.MediaColumns.MIME_TYPE, mime)
+                          put(
+                              MediaStore.MediaColumns.RELATIVE_PATH,
+                              (if (video) Environment.DIRECTORY_MOVIES else Environment.DIRECTORY_PICTURES) + "/WhatsApp Status"
+                          )
+                      }
+                      val uri = ctx.contentResolver.insert(collection, values) ?: return FAIL
+                      ctx.contentResolver.openOutputStream(uri)?.use { out ->
+                          f.inputStream().use { it.copyTo(out) }
+                      } ?: return FAIL
+                      SAVED
+                  } catch (e: Exception) {
+                      FAIL
+                  }
+              }
+          }
+          __EOF__
+          mkdir -p app/src/main/java/com/wsdl/app
+          cat > app/src/main/java/com/wsdl/app/SplashActivity.kt <<'__EOF__'
+          package com.wsdl.app
+
+          import android.app.Activity
+          import android.content.Intent
+          import android.graphics.Color
+          import android.os.Bundle
+          import android.os.Handler
+          import android.os.Looper
+          import android.view.Gravity
+          import android.widget.ImageView
+          import android.widget.LinearLayout
+          import android.widget.TextView
+
+          class SplashActivity : Activity() {
+              override fun onCreate(savedInstanceState: Bundle?) {
+                  super.onCreate(savedInstanceState)
+                  val d = resources.displayMetrics.density
+
+                  val root = LinearLayout(this).apply {
+                      orientation = LinearLayout.VERTICAL
+                      gravity = Gravity.CENTER
+                      setBackgroundColor(Color.parseColor("#0B141A"))
+                  }
+                  val logo = ImageView(this).apply {
+                      setImageResource(R.drawable.ic_status)
+                      layoutParams = LinearLayout.LayoutParams((120 * d).toInt(), (120 * d).toInt())
+                      scaleX = 0.6f; scaleY = 0.6f; alpha = 0f
+                  }
+                  val title = TextView(this).apply {
+                      text = "حفظ حالات واتساب"
+                      textSize = 26f
+                      setTextColor(Color.WHITE)
+                      gravity = Gravity.CENTER
+                      setPadding(0, (20 * d).toInt(), 0, 0)
+                      alpha = 0f
+                  }
+                  val sub = TextView(this).apply {
+                      text = "صور وفيديوهات الستوري بضغطة واحدة"
+                      textSize = 15f
+                      setTextColor(Color.parseColor("#25D366"))
+                      gravity = Gravity.CENTER
+                      alpha = 0f
+                  }
+                  root.addView(logo); root.addView(title); root.addView(sub)
+                  setContentView(root)
+
+                  logo.animate().alpha(1f).scaleX(1f).scaleY(1f).setDuration(700).start()
+                  title.animate().alpha(1f).setStartDelay(400).setDuration(600).start()
+                  sub.animate().alpha(1f).setStartDelay(700).setDuration(600).start()
+
+                  Handler(Looper.getMainLooper()).postDelayed({
+                      startActivity(Intent(this, MainActivity::class.java))
+                      finish()
+                      overridePendingTransition(android.R.anim.fade_in, android.R.anim.fade_out)
+                  }, 1700)
+              }
+          }
+          __EOF__
+          mkdir -p app/src/main/java/com/wsdl/app
+          cat > app/src/main/java/com/wsdl/app/StatusRepo.kt <<'__EOF__'
+          package com.wsdl.app
+
+          import android.os.Environment
+          import java.io.File
+
+          object StatusRepo {
+
+              class Item(val file: File, val video: Boolean)
+
+              private val IMAGES = setOf("jpg", "jpeg", "png", "webp", "gif")
+              private val VIDEOS = setOf("mp4", "3gp", "mkv")
+
+              private fun dirs(): List<File> {
+                  val r = Environment.getExternalStorageDirectory()
+                  return listOf(
+                      File(r, "Android/media/com.whatsapp/WhatsApp/Media/.Statuses"),
+                      File(r, "Android/media/com.whatsapp.w4b/WhatsApp Business/Media/.Statuses"),
+                      File(r, "WhatsApp/Media/.Statuses"),
+                      File(r, "WhatsApp Business/Media/.Statuses")
+                  )
+              }
+
+              // الأحدث أولاً
+              fun list(): List<Item> =
+                  dirs().flatMap { it.listFiles()?.toList() ?: emptyList() }
+                      .filter { it.isFile && it.extension.lowercase() in (IMAGES + VIDEOS) }
+                      .sortedByDescending { it.lastModified() }
+                      .map { Item(it, it.extension.lowercase() in VIDEOS) }
+          }
+          __EOF__
+          mkdir -p app/src/main/res/drawable
+          cat > app/src/main/res/drawable/ic_status.xml <<'__EOF__'
+          <vector xmlns:android="http://schemas.android.com/apk/res/android"
+              android:width="96dp" android:height="96dp"
+              android:viewportWidth="24" android:viewportHeight="24">
+              <path android:fillColor="#25D366"
+                  android:pathData="M12,12m-11,0a11,11 0,1 1,22 0a11,11 0,1 1,-22 0"/>
+              <path android:fillColor="#0B141A"
+                  android:pathData="M11,5h2v7h3l-4,4.5l-4,-4.5h3z"/>
+              <path android:fillColor="#0B141A"
+                  android:pathData="M7,18h10v2h-10z"/>
+          </vector>
+          __EOF__
+          mkdir -p app/src/main/res/values
+          cat > app/src/main/res/values/colors.xml <<'__EOF__'
+          <?xml version="1.0" encoding="utf-8"?>
+          <resources>
+              <color name="bg">#0B141A</color>
+          </resources>
+          __EOF__
+          mkdir -p app/src/main/res/values
+          cat > app/src/main/res/values/strings.xml <<'__EOF__'
+          <?xml version="1.0" encoding="utf-8"?>
+          <resources>
+              <string name="a11y_desc">تظهر الأيقونة العائمة داخل واتساب فقط، وعند الضغط عليها تُحفظ الحالة المعروضة في المعرض. لا تقرأ الخدمة محتوى الشاشة ولا ترسل أي بيانات.</string>
+          </resources>
+          __EOF__
+          mkdir -p app/src/main/res/values
+          cat > app/src/main/res/values/styles.xml <<'__EOF__'
+          <?xml version="1.0" encoding="utf-8"?>
+          <resources>
+              <style name="Theme.WS" parent="android:Theme.Material.NoActionBar">
+                  <item name="android:windowBackground">@color/bg</item>
+                  <item name="android:statusBarColor">@color/bg</item>
+                  <item name="android:navigationBarColor">@color/bg</item>
+              </style>
+              <style name="Theme.Splash" parent="android:Theme.Material.NoActionBar">
+                  <item name="android:windowBackground">@color/bg</item>
+                  <item name="android:statusBarColor">@color/bg</item>
+                  <item name="android:navigationBarColor">@color/bg</item>
+              </style>
+          </resources>
+          __EOF__
+          mkdir -p app/src/main/res/xml
+          cat > app/src/main/res/xml/accessibility_config.xml <<'__EOF__'
+          <?xml version="1.0" encoding="utf-8"?>
+          <accessibility-service xmlns:android="http://schemas.android.com/apk/res/android"
+              android:accessibilityEventTypes="typeWindowStateChanged"
+              android:accessibilityFeedbackType="feedbackGeneric"
+              android:accessibilityFlags="flagDefault"
+              android:notificationTimeout="100"
+              android:description="@string/a11y_desc"/>
+          __EOF__
+          cat > build.gradle.kts <<'__EOF__'
+          plugins {
+              id("com.android.application") version "8.5.2" apply false
+              id("org.jetbrains.kotlin.android") version "1.9.24" apply false
+          }
+          __EOF__
+          cat > gradle.properties <<'__EOF__'
+          org.gradle.jvmargs=-Xmx2048m
+          android.useAndroidX=false
+          kotlin.code.style=official
+          __EOF__
+          cat > settings.gradle.kts <<'__EOF__'
+          pluginManagement {
+              repositories { google(); mavenCentral(); gradlePluginPortal() }
+          }
+          dependencyResolutionManagement {
+              repositories { google(); mavenCentral() }
+          }
+          rootProject.name = "WAStatusSaver"
+          include(":app")
+          __EOF__
+
+      - name: Build
+        run: gradle assembleDebug --no-daemon --console=plain --stacktrace
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: WhatsApp-Status-APK
+          path: app/build/outputs/apk/debug/app-debug.apk

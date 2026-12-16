@@ -76,204 +76,14 @@ jobs:
 
                   <activity android:name=".MainActivity" android:exported="false"/>
                   <activity android:name=".PickerActivity" android:exported="false"/>
-
-                  <service
-                      android:name=".BubbleService"
-                      android:exported="true"
-                      android:label="حفظ حالات واتساب"
-                      android:permission="android.permission.BIND_ACCESSIBILITY_SERVICE">
-                      <intent-filter>
-                          <action android:name="android.accessibilityservice.AccessibilityService"/>
-                      </intent-filter>
-                      <meta-data
-                          android:name="android.accessibilityservice"
-                          android:resource="@xml/accessibility_config"/>
-                  </service>
               </application>
           </manifest>
-          __EOF__
-          mkdir -p app/src/main/java/com/wsdl/app
-          cat > app/src/main/java/com/wsdl/app/BubbleService.kt <<'__EOF__'
-          package com.wsdl.app
-
-          import android.accessibilityservice.AccessibilityService
-          import android.content.Intent
-          import android.graphics.PixelFormat
-          import android.os.Environment
-          import android.os.Handler
-          import android.os.Looper
-          import android.view.Gravity
-          import android.view.HapticFeedbackConstants
-          import android.view.MotionEvent
-          import android.view.WindowManager
-          import android.view.accessibility.AccessibilityEvent
-          import android.widget.ImageView
-          import android.widget.Toast
-
-          class BubbleService : AccessibilityService() {
-
-              companion object {
-                  var instance: BubbleService? = null
-                  val WA = setOf("com.whatsapp", "com.whatsapp.w4b")
-              }
-
-              private lateinit var wm: WindowManager
-              private val ui = Handler(Looper.getMainLooper())
-              private val prefs by lazy { getSharedPreferences("ws", MODE_PRIVATE) }
-              private var bubble: ImageView? = null
-              private var inWhatsApp = false
-
-              override fun onServiceConnected() {
-                  super.onServiceConnected()
-                  instance = this
-                  wm = getSystemService(WINDOW_SERVICE) as WindowManager
-              }
-
-              override fun onAccessibilityEvent(e: AccessibilityEvent?) {
-                  if (e == null || e.eventType != AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED) return
-                  val pkg = e.packageName?.toString() ?: return
-                  val cls = e.className?.toString() ?: ""
-
-                  if (pkg == packageName) {
-                      // شاشات تطبيقنا نفسه تُخفي الأيقونة، أما نافذة الأيقونة نفسها فنتجاهلها
-                      if (cls.startsWith("com.wsdl.app.")) { inWhatsApp = false; refresh() }
-                      return
-                  }
-                  if (pkg == "com.android.systemui" || pkg.contains("inputmethod") || pkg.contains("keyboard")) return
-
-                  inWhatsApp = pkg in WA
-                  refresh()
-              }
-
-              override fun onInterrupt() {}
-
-              override fun onUnbind(intent: Intent?): Boolean {
-                  hideBubble()
-                  instance = null
-                  return super.onUnbind(intent)
-              }
-
-              fun refresh() {
-                  val on = prefs.getBoolean("on", false)
-                  if (on && inWhatsApp) showBubble() else hideBubble()
-              }
-
-              // ---------- الأيقونة العائمة ----------
-
-              private fun showBubble() {
-                  if (bubble != null) return
-                  val dm = resources.displayMetrics
-                  val size = (58 * dm.density).toInt()
-
-                  val lp = WindowManager.LayoutParams(
-                      size, size,
-                      WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
-                      WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
-                          WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL,
-                      PixelFormat.TRANSLUCENT
-                  ).apply {
-                      gravity = Gravity.TOP or Gravity.START
-                      x = prefs.getInt("bx", dm.widthPixels - size - 16)
-                      y = prefs.getInt("by", dm.heightPixels / 2)
-                  }
-
-                  val v = ImageView(this).apply {
-                      setImageResource(R.drawable.ic_status)
-                      alpha = 0.92f
-                  }
-
-                  var sx = 0; var sy = 0
-                  var tx = 0f; var ty = 0f
-                  var moved = false
-                  var longFired = false
-                  val longRun = Runnable {
-                      longFired = true
-                      v.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
-                      openPicker()
-                  }
-
-                  v.setOnTouchListener { view, ev ->
-                      when (ev.action) {
-                          MotionEvent.ACTION_DOWN -> {
-                              sx = lp.x; sy = lp.y; tx = ev.rawX; ty = ev.rawY
-                              moved = false; longFired = false
-                              ui.postDelayed(longRun, 650)
-                          }
-                          MotionEvent.ACTION_MOVE -> {
-                              val dx = (ev.rawX - tx).toInt()
-                              val dy = (ev.rawY - ty).toInt()
-                              if (Math.abs(dx) + Math.abs(dy) > 14) {
-                                  moved = true
-                                  ui.removeCallbacks(longRun)
-                              }
-                              if (moved) {
-                                  lp.x = sx + dx; lp.y = sy + dy
-                                  try { wm.updateViewLayout(view, lp) } catch (ex: Exception) {}
-                              }
-                          }
-                          MotionEvent.ACTION_UP -> {
-                              ui.removeCallbacks(longRun)
-                              if (moved) {
-                                  prefs.edit().putInt("bx", lp.x).putInt("by", lp.y).apply()
-                              } else if (!longFired) {
-                                  view.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY)
-                                  quickSave()
-                              }
-                          }
-                          MotionEvent.ACTION_CANCEL -> ui.removeCallbacks(longRun)
-                      }
-                      true
-                  }
-
-                  try { wm.addView(v, lp); bubble = v } catch (ex: Exception) {}
-              }
-
-              private fun hideBubble() {
-                  bubble?.let { try { wm.removeView(it) } catch (ex: Exception) {} }
-                  bubble = null
-              }
-
-              private fun toast(t: String) = ui.post {
-                  Toast.makeText(applicationContext, t, Toast.LENGTH_SHORT).show()
-              }
-
-              // ---------- الحفظ ----------
-
-              // حفظ أحدث حالة تم تنزيلها (هي الحالة التي تشاهدها عادةً)
-              private fun quickSave() {
-                  if (!Environment.isExternalStorageManager()) {
-                      toast("فعّل «الوصول لكل الملفات» من التطبيق أولاً")
-                      return
-                  }
-                  Thread {
-                      val top = StatusRepo.list().firstOrNull()
-                      if (top == null) {
-                          toast("لا توجد حالات. افتح الحالة أولاً ثم جرّب")
-                      } else {
-                          toast(
-                              when (Saver.save(applicationContext, top.file)) {
-                                  Saver.SAVED -> if (top.video) "تم حفظ الفيديو ✔" else "تم حفظ الصورة ✔"
-                                  Saver.EXISTS -> "هذه الحالة محفوظة بالفعل"
-                                  else -> "تعذر الحفظ"
-                              }
-                          )
-                      }
-                  }.start()
-              }
-
-              private fun openPicker() {
-                  startActivity(
-                      Intent(this, PickerActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                  )
-              }
-          }
           __EOF__
           mkdir -p app/src/main/java/com/wsdl/app
           cat > app/src/main/java/com/wsdl/app/MainActivity.kt <<'__EOF__'
           package com.wsdl.app
 
           import android.app.Activity
-          import android.app.AlertDialog
           import android.content.Intent
           import android.graphics.Color
           import android.graphics.Typeface
@@ -284,18 +94,17 @@ jobs:
           import android.provider.Settings
           import android.view.Gravity
           import android.view.View
+          import android.view.ViewGroup
           import android.widget.Button
+          import android.widget.ImageView
           import android.widget.LinearLayout
           import android.widget.ScrollView
           import android.widget.TextView
-          import android.widget.Toast
 
           class MainActivity : Activity() {
 
-              private lateinit var tvA11y: TextView
               private lateinit var tvFiles: TextView
-              private lateinit var tvRun: TextView
-              private val prefs by lazy { getSharedPreferences("ws", MODE_PRIVATE) }
+              private lateinit var btnPerm: Button
 
               private fun dp(v: Int) = (v * resources.displayMetrics.density).toInt()
 
@@ -306,7 +115,7 @@ jobs:
                       if (stroke > 0) setStroke(dp(stroke), strokeColor)
                   }
 
-              private fun text(t: String, size: Float, color: Int) = TextView(this).apply {
+              private fun label(t: String, size: Float, color: Int) = TextView(this).apply {
                   text = t; textSize = size; setTextColor(color); gravity = Gravity.START
               }
 
@@ -316,15 +125,20 @@ jobs:
                       stateListAnimator = null
                       background = shape(bg, 16, if (stroke != 0) 2 else 0, stroke)
                       setOnClickListener { onClick() }
-                      layoutParams = LinearLayout.LayoutParams(0, dp(56), 1f).apply {
-                          setMargins(dp(5), 0, dp(5), 0)
+                      layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(56)).apply {
+                          setMargins(0, dp(6), 0, dp(6))
                       }
                   }
+
+              private fun openAllFilesSettings() {
+                  startActivity(
+                      Intent(Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION, Uri.parse("package:$packageName"))
+                  )
+              }
 
               override fun onCreate(savedInstanceState: Bundle?) {
                   super.onCreate(savedInstanceState)
                   val white = Color.WHITE
-                  val mute = Color.parseColor("#8696A0")
                   val green = Color.parseColor("#25D366")
 
                   val root = LinearLayout(this).apply {
@@ -333,44 +147,40 @@ jobs:
                       setPadding(dp(22), dp(56), dp(22), dp(28))
                   }
 
-                  root.addView(text("حفظ حالات واتساب", 30f, white).apply { setTypeface(typeface, Typeface.BOLD) })
-                  root.addView(text("صور وفيديوهات الستوري بضغطة واحدة", 16f, green).apply { setPadding(0, dp(4), 0, dp(24)) })
+                  root.addView(label("حفظ حالات واتساب", 30f, white).apply { setTypeface(typeface, Typeface.BOLD) })
+                  root.addView(label("صور وفيديوهات الستوري بضغطة واحدة", 16f, green).apply { setPadding(0, dp(4), 0, dp(24)) })
 
                   val card = LinearLayout(this).apply {
                       orientation = LinearLayout.VERTICAL
                       background = shape(Color.parseColor("#1F2C34"), 18)
                       setPadding(dp(18), dp(16), dp(18), dp(16))
                   }
-                  tvA11y = text("", 16f, white).apply { setPadding(0, 0, 0, dp(8)) }
-                  tvFiles = text("", 16f, white).apply { setPadding(0, 0, 0, dp(8)) }
-                  tvRun = text("", 16f, white)
-                  card.addView(tvA11y); card.addView(tvFiles); card.addView(tvRun)
+                  tvFiles = label("", 16f, white)
+                  card.addView(tvFiles)
                   root.addView(card)
 
-                  val row1 = LinearLayout(this).apply {
-                      orientation = LinearLayout.HORIZONTAL
-                      setPadding(0, dp(22), 0, dp(10))
-                  }
-                  row1.addView(button("تشغيل", green, Color.parseColor("#04201D")) { turnOn() })
-                  row1.addView(button("إيقاف", Color.TRANSPARENT, white, Color.parseColor("#2A3942")) { turnOff() })
-                  root.addView(row1)
-
-                  val row2 = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
-                  row2.addView(button("عرض الحالات واختيار ما أحفظه", Color.TRANSPARENT, green, green) {
-                      startActivity(Intent(this, PickerActivity::class.java))
+                  btnPerm = button("تفعيل الوصول لكل الملفات", Color.TRANSPARENT, green, 1) { openAllFilesSettings() }
+                  root.addView(btnPerm.apply {
+                      (layoutParams as LinearLayout.LayoutParams).topMargin = dp(18)
                   })
-                  root.addView(row2)
 
-                  root.addView(text(
-                      "\nطريقة الاستخدام\n\n" +
-                      "١. اضغط تشغيل (أول مرة تفعّل خدمة الوصول والوصول لكل الملفات).\n" +
-                      "٢. افتح واتساب، ستظهر أيقونة ⬇ عائمة داخله فقط.\n" +
-                      "٣. افتح الحالة (الستوري) واضغط الأيقونة، فتُحفظ في المعرض.\n" +
-                      "٤. لاختيار حالة بعينها اضغط الأيقونة مطولاً.\n" +
-                      "٥. تجد الملفات في Pictures/WhatsApp Status و Movies/WhatsApp Status.\n\n" +
-                      "احترم خصوصية أصحاب الحالات، ولا تعيد نشرها بدون إذنهم.",
-                      15f, mute
-                  ).apply { setLineSpacing(dp(4).toFloat(), 1f) })
+                  root.addView(button("عرض الحالات واختيار ما أحفظه", green, Color.parseColor("#04201D")) {
+                      if (Environment.isExternalStorageManager()) {
+                          startActivity(Intent(this, PickerActivity::class.java))
+                      } else {
+                          openAllFilesSettings()
+                      }
+                  }.apply { (layoutParams as LinearLayout.LayoutParams).topMargin = dp(18) })
+
+                  root.addView(ImageView(this).apply {
+                      setImageResource(R.drawable.aw_logo)
+                      adjustViewBounds = true
+                      alpha = 1f
+                      layoutParams = LinearLayout.LayoutParams(dp(200), ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                          gravity = Gravity.CENTER_HORIZONTAL
+                          topMargin = dp(56)
+                      }
+                  })
 
                   setContentView(ScrollView(this).apply {
                       setBackgroundColor(Color.parseColor("#0B141A"))
@@ -380,71 +190,10 @@ jobs:
 
               override fun onResume() {
                   super.onResume()
-                  updateStatus()
-              }
-
-              private fun a11yEnabled(): Boolean {
-                  val s = Settings.Secure.getString(contentResolver, Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES)
-                      ?: return false
-                  return s.split(':').any { it.startsWith("$packageName/") }
-              }
-
-              private fun updateStatus() {
-                  val ok = Color.parseColor("#25D366")
-                  val bad = Color.parseColor("#FF6B81")
-                  val a = a11yEnabled()
-                  val f = Environment.isExternalStorageManager()
-                  val on = a && f && prefs.getBoolean("on", false)
-
-                  tvA11y.text = if (a) "✔  خدمة الوصول مفعّلة" else "✖  خدمة الوصول غير مفعّلة"
-                  tvA11y.setTextColor(if (a) ok else bad)
-                  tvFiles.text = if (f) "✔  الوصول لكل الملفات مفعّل" else "✖  الوصول لكل الملفات غير مفعّل"
-                  tvFiles.setTextColor(if (f) ok else bad)
-                  tvRun.text = if (on) "✔  الأيقونة العائمة تعمل داخل واتساب" else "●  الأيقونة العائمة متوقفة"
-                  tvRun.setTextColor(if (on) ok else Color.parseColor("#8696A0"))
-              }
-
-              private fun turnOn() {
-                  if (!a11yEnabled()) { showHelp(); return }
-                  if (!Environment.isExternalStorageManager()) {
-                      Toast.makeText(this, "فعّل «السماح بالوصول لكل الملفات» ثم ارجع واضغط تشغيل", Toast.LENGTH_LONG).show()
-                      startActivity(
-                          Intent(Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION, Uri.parse("package:$packageName"))
-                      )
-                      return
-                  }
-                  prefs.edit().putBoolean("on", true).apply()
-                  BubbleService.instance?.refresh()
-                  updateStatus()
-                  Toast.makeText(this, "تم التشغيل. افتح واتساب الآن", Toast.LENGTH_LONG).show()
-              }
-
-              private fun turnOff() {
-                  prefs.edit().putBoolean("on", false).apply()
-                  BubbleService.instance?.refresh()
-                  updateStatus()
-                  Toast.makeText(this, "تم الإيقاف", Toast.LENGTH_SHORT).show()
-              }
-
-              private fun showHelp() {
-                  AlertDialog.Builder(this)
-                      .setTitle("تفعيل خدمة الوصول")
-                      .setMessage(
-                          "الأيقونة العائمة تحتاج تفعيل خدمة الوصول مرة واحدة:\n\n" +
-                          "١. اضغط «فتح الإعدادات» ← التطبيقات المثبتة ← حفظ حالات واتساب ← فعّلها.\n\n" +
-                          "لو الزر رمادي ولا يمكن تفعيله:\n" +
-                          "اضغط «معلومات التطبيق» ← قائمة ⋮ ← «السماح بالإعدادات المقيّدة»، ثم ارجع وفعّل الخدمة."
-                      )
-                      .setPositiveButton("فتح الإعدادات") { _, _ ->
-                          startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
-                      }
-                      .setNeutralButton("معلومات التطبيق") { _, _ ->
-                          startActivity(
-                              Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:$packageName"))
-                          )
-                      }
-                      .setNegativeButton("إلغاء", null)
-                      .show()
+                  val ok = Environment.isExternalStorageManager()
+                  tvFiles.text = if (ok) "✔  الوصول لكل الملفات مفعّل" else "✖  الوصول لكل الملفات غير مفعّل"
+                  tvFiles.setTextColor(Color.parseColor(if (ok) "#25D366" else "#FF6B81"))
+                  btnPerm.visibility = if (ok) View.GONE else View.VISIBLE
               }
           }
           __EOF__
@@ -748,6 +497,204 @@ jobs:
                       .map { Item(it, it.extension.lowercase() in VIDEOS) }
           }
           __EOF__
+          mkdir -p app/src/main/res/drawable-nodpi
+          base64 -d > app/src/main/res/drawable-nodpi/aw_logo.png <<'__EOF__'
+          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
+          WuUAAAAASUVORK5CYII=
+          __EOF__
           mkdir -p app/src/main/res/drawable
           cat > app/src/main/res/drawable/ic_status.xml <<'__EOF__'
           <vector xmlns:android="http://schemas.android.com/apk/res/android"
@@ -769,13 +716,6 @@ jobs:
           </resources>
           __EOF__
           mkdir -p app/src/main/res/values
-          cat > app/src/main/res/values/strings.xml <<'__EOF__'
-          <?xml version="1.0" encoding="utf-8"?>
-          <resources>
-              <string name="a11y_desc">تظهر الأيقونة العائمة داخل واتساب فقط، وعند الضغط عليها تُحفظ الحالة المعروضة في المعرض. لا تقرأ الخدمة محتوى الشاشة ولا ترسل أي بيانات.</string>
-          </resources>
-          __EOF__
-          mkdir -p app/src/main/res/values
           cat > app/src/main/res/values/styles.xml <<'__EOF__'
           <?xml version="1.0" encoding="utf-8"?>
           <resources>
@@ -790,16 +730,6 @@ jobs:
                   <item name="android:navigationBarColor">@color/bg</item>
               </style>
           </resources>
-          __EOF__
-          mkdir -p app/src/main/res/xml
-          cat > app/src/main/res/xml/accessibility_config.xml <<'__EOF__'
-          <?xml version="1.0" encoding="utf-8"?>
-          <accessibility-service xmlns:android="http://schemas.android.com/apk/res/android"
-              android:accessibilityEventTypes="typeWindowStateChanged"
-              android:accessibilityFeedbackType="feedbackGeneric"
-              android:accessibilityFlags="flagDefault"
-              android:notificationTimeout="100"
-              android:description="@string/a11y_desc"/>
           __EOF__
           cat > build.gradle.kts <<'__EOF__'
           plugins {
